@@ -1,0 +1,9 @@
+# CPU-only PyTorch (small download; there is no GPU on Streamlit Cloud). Choose Python 3.11 (or 3.12) when deploying.
+torch @ https://download.pytorch.org/whl/cpu/torch-2.2.0%2Bcpu-cp311-cp311-linux_x86_64.whl ; python_version == "3.11"
+torch @ https://download.pytorch.org/whl/cpu/torch-2.2.0%2Bcpu-cp312-cp312-linux_x86_64.whl ; python_version == "3.12"
+numpy==1.26.4
+scipy==1.16.3
+mne==1.10.1
+pytorch-tcn==1.2.3
+streamlit==1.44.1
+matplotlib==3.8.2
