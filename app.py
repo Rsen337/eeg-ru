@@ -15,21 +15,23 @@ import sys
 import tempfile
 from pathlib import Path
 
-import matplotlib
-import matplotlib.ticker
 import numpy as np
+import pandas as pd
 import streamlit as st
 import torch
 
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt  # noqa: E402
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import analysis  # noqa: E402
 import eeg_core as core  # noqa: E402
+import viz  # noqa: E402
 
 st.set_page_config(page_title="Детектор патологической ЭЭГ", page_icon="🧠", layout="wide")
 torch.set_num_threads(max(1, os.cpu_count() or 1))
 DEVICE = "cpu"
+# Входит в ключи кэша: после обновления кода или данных на сервере старые объекты не используются.
+VERSION = "-".join(str((HERE / f).stat().st_mtime_ns) for f in
+                   ("eeg_core.py", "analysis.py", "models.py", "reference.json", "model_bundle/bundle.json"))
 
 CUT_RU = {
     "0.50 (default)": ("Стандартный порог 50 %", "Сбалансированный режим."),
@@ -42,13 +44,21 @@ CUT_RU = {
 }
 
 
+st.markdown("""<style>
+.block-container{max-width:1240px;padding-top:3rem}
+.block-container h1{font-size:2.3rem;letter-spacing:-.015em}
+.block-container h2{font-size:1.65rem;padding-top:1.6rem}
+iframe{display:block}
+</style>""", unsafe_allow_html=True)
+
+
 @st.cache_resource
-def get_bundle():
+def get_bundle(version: str):
     return core.ModelBundle(device=DEVICE)
 
 
 @st.cache_data(max_entries=4, show_spinner=False)
-def prepare(file_hash: str, _data: bytes, minutes: int):
+def prepare(version: str, file_hash: str, _data: bytes, minutes: int):
     """Чтение и предобработка EDF (кэшируется по содержимому файла)."""
     fd, tmp = tempfile.mkstemp(suffix=".edf")
     try:
@@ -60,13 +70,26 @@ def prepare(file_hash: str, _data: bytes, minutes: int):
 
 
 @st.cache_data(max_entries=8, show_spinner=False)
-def score(file_hash: str, _x: np.ndarray, age, sex):
-    return get_bundle().window_logits(_x, age, sex)
+def score(version: str, file_hash: str, _x: np.ndarray, age, sex):
+    """Логиты 5 сетей по минутам, вклад каждого момента времени, отклики слоёв для самой значимой минуты."""
+    b = get_bundle(VERSION)
+    det = b.details(_x, age, sex)
+    return det, b.activations(_x[int(det["per_net"].mean(0).argmax())], age, sex)
+
+
+@st.cache_data(max_entries=4, show_spinner=False)
+def measure(version: str, file_hash: str, _windows: np.ndarray, missing: tuple):
+    return analysis.measure(_windows * 1e6, missing)
+
+
+@st.cache_data
+def get_reference(version: str):
+    return analysis.load_reference()
 
 
 @st.cache_data(max_entries=16, show_spinner=False)
-def explain_window(file_hash: str, _x_one: np.ndarray, age, sex, win_idx: int):
-    attr = core.saliency(get_bundle().ensemble(age, sex), _x_one, device=DEVICE)
+def explain_window(version: str, file_hash: str, _x_one: np.ndarray, age, sex, win_idx: int):
+    attr = core.saliency(get_bundle(VERSION).ensemble(age, sex), _x_one, device=DEVICE)
     return core.summarize_saliency(attr, seconds_per_bin=2.0)
 
 
@@ -79,18 +102,8 @@ def header_age_sex(data: bytes):
     return age, sex
 
 
-def verdict(p, cut):
-    lo, hi = max(0.0, cut - 0.15), min(1.0, cut + 0.15)
-    if p >= hi:
-        return "Вероятно, патология", "#c0392b"
-    if p <= lo:
-        return "Вероятно, норма", "#1e8449"
-    if p >= cut:
-        return "Скорее патология - нужна оценка врача", "#b9770e"
-    return "Скорее норма - нужна оценка врача", "#b9770e"
-
-
-bundle = get_bundle()
+bundle = get_bundle(VERSION)
+ref = get_reference(VERSION)
 cfg = bundle.cfg
 
 # ----------------------------------------------------------------- боковая панель
@@ -106,144 +119,144 @@ with st.sidebar:
     cut_key = st.selectbox("Порог решения", cut_keys, index=0,
                            format_func=lambda k: CUT_RU.get(k, (k,))[0])
     cut = float(cfg["cutoffs"][cut_key])
-    st.caption(CUT_RU.get(cut_key, ("", ""))[1] + f" Порог: {cut:.0%}.")
+    st.caption(CUT_RU.get(cut_key, ("", ""))[1] + f" Порог: {viz.pct(cut)}.")
     ce = (cfg.get("cutoff_eval_metrics") or {}).get(cut_key, cfg["eval_metrics"])
     st.subheader("Точность на тестовой выборке TUH (276 записей)")
     c1, c2 = st.columns(2)
-    c1.metric("Точность", f"{ce['acc']:.1%}")
-    c2.metric("ROC AUC", f"{cfg['eval_metrics']['auc']:.3f}")
-    c1.metric("Чувствительность", f"{ce['sens']:.1%}")
-    c2.metric("Специфичность", f"{ce['spec']:.1%}")
+    c1.metric("Точность", viz.pct(ce['acc'], 1))
+    c2.metric("ROC AUC", viz.num(cfg['eval_metrics']['auc'], 3))
+    c1.metric("Чувствительность", viz.pct(ce['sens'], 1))
+    c2.metric("Специфичность", viz.pct(ce['spec'], 1))
     st.caption("Тестовая выборка не использовалась ни при обучении, ни при выборе порога.")
-    st.divider()
-    explain = st.checkbox("Показать, на что смотрела модель (карта значимости)", value=True)
     st.divider()
     st.caption("⚠️ Исследовательский прототип. Не является медицинским изделием и не предназначен "
                "для постановки диагноза.")
 
 # ----------------------------------------------------------------- ввод
-st.title("🧠 Детектор патологической ЭЭГ")
-st.write("Загрузите запись ЭЭГ в формате **EDF / EDF+** (референтный монтаж, 19 электродов системы 10-20, "
-         "желательно A1/A2). Модель вернёт вероятность того, что запись **патологическая**.")
+st.title("Детектор патологической ЭЭГ")
+st.write("Загрузите запись ЭЭГ. Программа покажет, как она её обрабатывает, оценит вероятность патологии "
+         "и объяснит, на что опиралась.")
 
-up = st.file_uploader("Файл ЭЭГ (.edf): перетащите его сюда или нажмите «Browse files»",
+up = st.file_uploader("Файл EDF / EDF+: референтный монтаж, 19 электродов системы 10-20, желательно A1/A2",
                       type=["edf"], accept_multiple_files=False)
 if up is None:
-    st.info("Файл обрабатывается только в памяти и не сохраняется.")
+    st.caption("Файл обрабатывается только в памяти и не сохраняется.")
+    st.markdown("""
+**Что вы увидите**
+
+- обработку вашей записи по шагам: от сырого сигнала до решения пяти нейросетей;
+- вероятность патологии и сравнение с 276 проверочными записями;
+- саму ЭЭГ с подсветкой мест, повлиявших на решение;
+- ритмы, амплитуду и асимметрию в сравнении с нормой для возраста пациента.
+""")
     st.stop()
 
 data = up.getvalue()
 fhash = hashlib.sha1(data).hexdigest()
 
 h_age, h_sex = header_age_sex(data)
-c1, c2, c3, _ = st.columns([1, 1, 2, 2])
-age = c1.number_input("Возраст пациента", 0, 110, h_age if h_age is not None else 50,
-                      help="Берётся из заголовка EDF, если он там есть. Модель учитывает возраст и пол.")
+c1, c2, c3 = st.columns([1, 1, 2])
+age = int(c1.number_input("Возраст пациента", 0, 110, h_age if h_age is not None else 50,
+                          help="Берётся из заголовка EDF, если он там есть. Модель учитывает возраст и пол."))
 sex_ru = c2.selectbox("Пол", ["Ж", "М"], index=1 if h_sex == "M" else 0)
 sex = "F" if sex_ru == "Ж" else "M"
-truth = c3.selectbox("Известное заключение (необязательно, для проверки)",
-                     ["не указано", "норма", "патология"])
+truth = c3.selectbox("Известное заключение (необязательно, для проверки)", ["не указано", "норма", "патология"])
 if h_age is None:
     st.caption("Возраст не найден в заголовке файла - укажите его вручную.")
 
 # ----------------------------------------------------------------- анализ
-with st.spinner("Чтение и предобработка записи..."):
+with st.status("Анализ записи...", expanded=False) as status:
     try:
-        prep = prepare(fhash, data, bundle.minutes)
+        status.update(label="Чтение файла, усреднённый референт и фильтр...")
+        prep = prepare(VERSION, fhash, data, bundle.minutes)
     except core.InputError as e:
+        status.update(label="Запись не подходит для анализа", state="error")
         st.error(str(e))
         st.stop()
+    X = bundle.prepare(prep.windows)
+    status.update(label=f"{len(bundle.members)} нейросетей оценивают {len(X)} мин записи...")
+    det, acts = score(VERSION, fhash, X, age, sex)
+    status.update(label="Измерение ритмов...")
+    meas = measure(VERSION, fhash, prep.windows, tuple(prep.report.missing))
+    if meas["artifact"] > 0.9 and meas["amp"] < 1.0:
+        status.update(label="Запись не подходит для анализа", state="error")
+        st.error("В записи почти нет сигнала: каналы пустые или электроды были отключены. Оценка была бы бессмысленной.")
+        st.stop()
+    status.update(label="Анализ завершён", state="complete")
+    st.write(f"Прочитано каналов: {len(prep.report.original)}. Длительность: {viz.num(prep.duration_s / 60, 1)} мин. "
+             f"Оценено минут: {len(X)}.")
 
-X = bundle.prepare(prep.windows)
-with st.spinner(f"Работают {len(bundle.members)} нейросетей..."):
-    win_logits = score(fhash, X, int(age), sex)
-probs = bundle.calibrated(win_logits)
+win_logits = det["per_net"].mean(0)
+win_p = bundle.calibrated(win_logits)
+net_p = bundle.calibrated(det["per_net"])
 p_main = float(bundle.calibrated(win_logits.mean()))
-label, colour = verdict(p_main, cut)
+group = ref["groups"][analysis.age_group(age)]
 
-st.subheader(up.name)
 for w in prep.warnings:
     st.warning(w)
 
-left, right = st.columns([1, 2])
-with left:
-    st.markdown(
-        f"<div style='padding:1.2rem;border-radius:12px;border:2px solid {colour}'>"
-        f"<div style='font-size:0.95rem;opacity:.8'>Вероятность патологической ЭЭГ</div>"
-        f"<div style='font-size:2.8rem;font-weight:700;color:{colour};line-height:1.1;white-space:nowrap'>{p_main:.0%}</div>"
-        f"<div style='font-size:1.1rem;font-weight:600;color:{colour}'>{label}</div>"
-        f"<div style='font-size:0.8rem;opacity:.7'>порог решения {cut:.0%}</div></div>",
-        unsafe_allow_html=True,
-    )
-    st.caption(f"Оценка по {len(probs)} одноминутным окнам (первые {len(probs)} мин записи).")
-    if truth != "не указано":
-        ok = (p_main >= cut) == (truth == "патология")
-        st.info(f"Известное заключение: **{truth}** - модель {'права ✅' if ok else 'ошиблась ❌'}")
-    st.caption(f"Запись: {prep.duration_s / 60:.1f} мин, {prep.sfreq_original:g} Гц, "
-               f"{len(prep.report.original)} каналов в файле.")
-with right:
-    if len(probs) > 1:
-        fig, ax = plt.subplots(figsize=(8, 2.6))
-        ax.bar(np.arange(len(probs)), probs * 100, color=[verdict(p, cut)[1] for p in probs], width=0.8)
-        ax.axhline(cut * 100, color="grey", ls="--", lw=1)
-        ax.set_ylim(0, 100)
-        ax.set_xlabel("минута записи")
-        ax.xaxis.set_major_locator(matplotlib.ticker.MaxNLocator(integer=True))
-        ax.set_ylabel("P(патология), %")
-        ax.set_title("Оценка каждого одноминутного окна (итог - их среднее)", fontsize=10)
-        st.pyplot(fig, clear_figure=True)
-        win_idx = st.slider("Минута для подробного просмотра", 0, len(probs) - 1, int(np.argmax(probs)))
-    else:
-        win_idx = 0
+# ----------------------------------------------------------------- обработка по шагам
+st.header("Как обрабатывалась запись")
+st.caption(f"{up.name}. Все графики построены по данным этой записи; можно остановить показ или выбрать любой шаг.")
+viz.show("pipeline", viz.pipeline_data(prep, bundle, X, acts, net_p, win_p, p_main, cut, f"{fhash[:12]}-{age}{sex}"), 590)
 
-# ----------------------------------------------------------------- объяснение
-if explain:
-    with st.spinner("Расчёт карты значимости (интегрированные градиенты)..."):
-        per_ch, heat = explain_window(fhash, X[win_idx], int(age), sex, win_idx)
+# ----------------------------------------------------------------- результат
+st.header("Результат")
+viz.show("result", viz.result_data(bundle, det, net_p, win_p, p_main, cut, ref, truth), 860)
 
-    st.markdown(f"### Где модель нашла признаки патологии - минута {win_idx} (P = {probs[win_idx]:.0%})")
-    st.caption("Цветной фон показывает, насколько каждый электрод и каждый 2-секундный отрезок сдвигали "
-               "решение в сторону «патология» (метод интегрированных градиентов). Это то, на что опиралась "
-               "сеть, а **не** клиническая локализация очага или заболевания.")
-    sig = prep.windows[win_idx] * 1e6  # мкВ
-    t = np.arange(sig.shape[1]) / core.SFREQ
-    step = 4
-    spacing = np.percentile(np.abs(sig), 99) * 1.2 + 1e-9
-    fig, ax = plt.subplots(figsize=(14, 8))
-    ax.imshow(heat, aspect="auto", cmap="Reds", alpha=0.55, vmin=0, vmax=1,
-              extent=[0, heat.shape[1] * 2.0, 21 - 0.5, -0.5])
-    for i in range(21):
-        ax.plot(t[::step], i - np.clip(sig[i, ::step] / spacing, -0.6, 0.6), lw=0.5, color="#1b2631")
-    ax.set_yticks(range(21))
-    ax.set_yticklabels(core.ELECTRODES)
-    ax.set_xlim(0, 60)
-    ax.set_ylim(21 - 0.5, -0.5)
-    ax.set_xlabel("секунды")
-    ax.set_title(f"ЭЭГ, минута {win_idx} (усреднённый референт, 0,5-40 Гц) с картой значимости", fontsize=11)
-    st.pyplot(fig, clear_figure=True)
+items = viz.measure_items(meas, group)
+main, care = viz.explanation(p_main, cut, {"rec": bundle.calibrated(det["per_net"].mean(1))}, win_p, meas, items, prep,
+                             h_age is not None, ref)
+c1, c2 = st.columns(2, gap="large")
+c1.markdown("#### Что это значит\n" + "\n".join(f"- {t}" for t in main))
+c2.markdown("#### На что обратить внимание\n" + "\n".join(f"- {t}" for t in care))
 
-    c1, c2 = st.columns(2)
-    with c1:
-        order = np.argsort(per_ch)[::-1]
-        fig, ax = plt.subplots(figsize=(6, 4.5))
-        ax.barh([core.ELECTRODES[i] for i in order][::-1], (per_ch[order] * 100)[::-1], color="#c0392b")
-        ax.set_xlabel("% признаков «патологии»")
-        ax.set_title("Вклад электродов", fontsize=10)
-        st.pyplot(fig, clear_figure=True)
-    with c2:
-        top = order[:3]
-        seg = np.argsort(heat.sum(axis=0))[::-1][:3]
-        left_side = {"FP1", "F3", "F7", "C3", "T3", "T5", "P3", "O1", "A1"}
-        right_side = {"FP2", "F4", "F8", "C4", "T4", "T6", "P4", "O2", "A2"}
-        lsum = sum(per_ch[i] for i, e in enumerate(core.ELECTRODES) if e in left_side)
-        rsum = sum(per_ch[i] for i, e in enumerate(core.ELECTRODES) if e in right_side)
-        st.markdown("**Кратко**")
-        st.markdown(
-            "- Наиболее значимые электроды: "
-            + ", ".join(f"**{core.ELECTRODES[i]}** ({per_ch[i]:.0%})" for i in top)
-            + "\n- Наиболее значимые отрезки: " + ", ".join(f"{s * 2}-{s * 2 + 2} с" for s in sorted(seg))
-            + f"\n- Распределение по полушариям: левое **{lsum:.0%}**, правое **{rsum:.0%}**, "
-              f"средняя линия **{1 - lsum - rsum:.0%}**")
 
-with st.expander("Использованное соответствие каналов"):
-    st.write({e: prep.report.mapping.get(e, "отсутствует -> нули") for e in core.ELECTRODES})
+# ----------------------------------------------------------------- просмотр ЭЭГ
+@st.fragment
+def eeg_section():
+    st.header("Что именно увидела модель")
+    n = len(win_p)
+    top = int(np.argmax(win_p))
+    win = top
+    if n > 1:
+        picked = st.segmented_control(
+            "Минута записи (сначала открыта та, где оценка выше всего)", list(range(n)), default=top,
+            format_func=lambda i: f"{i + 1}-я: {viz.pct(win_p[i])}", key=f"minute-{fhash[:12]}-{age}{sex}")
+        win = top if picked is None else picked
+    with st.spinner("Расчёт карты значимости..."):
+        per_ch, heat = explain_window(VERSION, fhash, X[win], age, sex, win)
+    st.caption("Оранжевым подсвечены места, сдвигавшие решение к патологии. Запись можно листать мышью или стрелками, "
+               "менять усиление и монтаж. Отрицательность вверх, как принято в ЭЭГ.")
+    viz.show("viewer", viz.viewer_data(prep.windows[win] * 1e6, per_ch, heat), 1010)
+
+
+eeg_section()
+
+# ----------------------------------------------------------------- измерения
+st.header("Измерения ЭЭГ")
+if "pct" in group:
+    a0, a1 = group["age"]
+    ages = f"{a0} лет и старше" if a1 > 110 else f"{a0}-{a1} лет"
+    st.caption(f"Обычные показатели, посчитанные без нейросети, рядом с {group['n']} нормальными записями TUH "
+               f"той же возрастной группы ({ages}). Это статистика, а не клинические нормы: выход за пределы сам по себе "
+               "не означает болезнь.")
+else:
+    st.caption("Обычные показатели, посчитанные без нейросети. Для пациентов младше 18 лет в TUH слишком мало нормальных "
+               "записей, поэтому сравнения с нормой нет.")
+viz.show("measures", viz.measures_data(meas, group, ref), 1220)
+
+# ----------------------------------------------------------------- таблицы
+with st.expander("Все числа таблицей"):
+    st.dataframe(pd.DataFrame([{
+        "Показатель": i["name"], "Значение": f"{i['text']} {i['unit']}".strip(),
+        "90 % нормальных записей": f"{i['ends'][0]}-{i['ends'][1]}" if i["p"] else "нет данных",
+        "Вывод": i["verdict"] or ""} for i in items]), hide_index=True, use_container_width=True)
+    tab = pd.DataFrame({f"Сеть {k + 1}": [viz.pct(v) for v in net_p[k]] for k in range(len(net_p))})
+    tab.insert(0, "Минута", range(1, len(win_p) + 1))
+    tab["Вместе"] = [viz.pct(v) for v in win_p]
+    st.dataframe(tab, hide_index=True, use_container_width=True)
+with st.expander("Соответствие каналов"):
+    st.dataframe(pd.DataFrame([{"Электрод": viz.nice(e), "Канал в файле": prep.report.mapping.get(e, "нет, заменён нулями"),
+                                "Пригодных отрезков": viz.pct(meas["good_frac"][i])}
+                               for i, e in enumerate(core.ELECTRODES)]), hide_index=True, use_container_width=True)

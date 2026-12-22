@@ -1,5 +1,5 @@
 """
-Ядро детектора патологической ЭЭГ (версия для демонстрации, Hugging Face Space).
+Ядро детектора патологической ЭЭГ (версия для демонстрации).
 
 Предобработка совпадает с обучением:
     21 референтный канал (имена TUH) -> усреднённый референт -> полосовой фильтр 0,5-40 Гц ->
@@ -98,6 +98,7 @@ class Prepared:
     sfreq_original: float
     report: ChannelReport
     warnings: list
+    demo: dict = field(default_factory=dict)  # фрагмент «до / после» для показа обработки
 
 
 def prepare_recording(path: str | Path, max_minutes: int = 11) -> Prepared:
@@ -143,6 +144,7 @@ def prepare_recording(path: str | Path, max_minutes: int = 11) -> Prepared:
                          force_update_info=True)
     raw.reorder_channels([rep.mapping.get(e, f"__{e}") for e in ELECTRODES])
 
+    before = raw.get_data().astype(np.float32)  # только для показа; на оценку не влияет
     raw.set_eeg_reference(verbose="ERROR")
     raw.filter(l_freq=0.5, h_freq=40, verbose="ERROR")
     if abs(sf - SFREQ) > 1e-6:
@@ -153,7 +155,34 @@ def prepare_recording(path: str | Path, max_minutes: int = 11) -> Prepared:
     n_win = int(min(dur, max_minutes * 60.0) // WINDOW_S)
     n_win = max(1, min(n_win, data.shape[1] // N_SAMPLES))
     windows = np.stack([data[:, i * N_SAMPLES:(i + 1) * N_SAMPLES] for i in range(n_win)])
-    return Prepared(windows, dur, sf, rep, warnings)
+    return Prepared(windows, dur, sf, rep, warnings, _demo(before, data, sf))
+
+
+def _demo(before: np.ndarray, after: np.ndarray, sf: float, seconds: int = 10) -> dict:
+    """10-секундный фрагмент и спектр до и после обработки (мкВ) - только для визуализации."""
+    n = int(min(before.shape[1] / sf, after.shape[1] / SFREQ, 300) // seconds)
+    seg = after[:, : int(n * seconds * SFREQ)].reshape(21, n, -1) * 1e6
+    amp = np.median(seg.max(-1) - seg.min(-1), axis=0)
+    k = int(np.argmin(np.abs(amp - np.median(amp))))  # типичный по амплитуде отрезок
+    a = before[:, int(k * seconds * sf): int((k + 1) * seconds * sf)] * 1e6
+    a = a - a.mean(1, keepdims=True)
+    m = int(seconds * SFREQ)
+    if a.shape[1] != m:
+        grid = np.linspace(0, a.shape[1] - 1, m)
+        a = np.stack([np.interp(grid, np.arange(a.shape[1]), c) for c in a])
+
+    def psd(x, fs):
+        nper = int(4 * fs)
+        w = np.hanning(nper)
+        x = x[:, : int(min(x.shape[1], 120 * fs)) // nper * nper].reshape(21, -1, nper) * 1e6
+        f = np.abs(np.fft.rfft((x - x.mean(-1, keepdims=True)) * w, axis=-1)) ** 2 * 2 / (fs * (w ** 2).sum())
+        fr = np.fft.rfftfreq(nper, 1 / fs)
+        return fr[fr <= 80], np.median(f, axis=(0, 1))[fr <= 80]
+
+    f0, p0 = psd(before, sf)
+    f1, p1 = psd(after, SFREQ)
+    return {"start_s": k * seconds, "seconds": seconds, "raw": a.astype(np.float32),
+            "clean": seg[:, k].astype(np.float32), "f_raw": f0, "p_raw": p0, "f_clean": f1, "p_clean": p1}
 
 
 def read_edf_age_sex(path) -> tuple[int | None, str | None]:
@@ -221,6 +250,56 @@ class ModelBundle:
         ens = self.ensemble(age, sex)
         return np.concatenate([ens(torch.from_numpy(x[i:i + 16]).to(self.device)).squeeze(-1).cpu().numpy()
                                for i in range(0, len(x), 16)])
+
+    @torch.no_grad()
+    def details(self, x: np.ndarray, age=None, sex=None) -> dict:
+        """Логиты каждой сети и точный вклад каждого момента времени.
+
+        Последний слой сети усредняет 32 признака по времени и берёт их взвешенную сумму, поэтому
+        логит окна равен среднему по времени от z(t): разложение точное, а не приближённое.
+        """
+        ens = self.ensemble(age, sex)
+        per_net, curves = [], []
+        for m, meta in zip(ens.members, ens.metas):
+            w, b = m.fc1.weight[0], m.fc1.bias[0]
+            const = b + ((w[32:] * meta[0]).sum() if meta is not None else 0.0)
+            grabbed = []
+            h = m.tcn4.register_forward_hook(lambda _m, _i, o: grabbed.append(o))
+            try:
+                for i in range(0, len(x), 4):
+                    xb = torch.from_numpy(x[i:i + 4]).to(self.device)
+                    m(xb, None if meta is None else meta.expand(len(xb), -1))
+            finally:
+                h.remove()
+            z = torch.einsum("c,nct->nt", w[:32], torch.cat(grabbed)) + const
+            per_net.append(z.mean(1).cpu().numpy())
+            curves.append(z.cpu().numpy())
+        return {"per_net": np.stack(per_net), "curve": np.mean(curves, axis=0)}
+
+    @torch.no_grad()
+    def activations(self, x_one: np.ndarray, age=None, sex=None, cols: int = 120) -> list:
+        """Настоящие отклики слоёв первой сети ансамбля для одной минуты (для показа)."""
+        ens = self.ensemble(age, sex)
+        m, meta = ens.members[0], ens.metas[0]
+        out, hooks = [("input", np.abs(x_one))], []
+        for name in ("block1", "block2", "block3", "tcn1", "tcn2", "tcn3", "tcn4"):
+            hooks.append(getattr(m, name).register_forward_hook(
+                lambda _m, _i, o, name=name: out.append((name, np.abs(o[0].cpu().numpy())))))
+        try:
+            m(torch.from_numpy(x_one[None]), meta)
+        finally:
+            for h in hooks:
+                h.remove()
+        res = []
+        for name, a in out:
+            n = a.shape[1] // cols
+            a = a[:, : n * cols].reshape(a.shape[0], cols, n).mean(2)
+            hi = np.percentile(a, 98, axis=1, keepdims=True)
+            res.append((name, np.clip(a / (hi + 1e-9), 0, 1).astype(np.float32)))
+        return res
+
+    def n_params(self) -> int:
+        return sum(p.numel() for m in self.members for p in m.parameters())
 
     def calibrated(self, logit):
         return 1.0 / (1.0 + np.exp(-(self.a * np.asarray(logit) + self.b)))

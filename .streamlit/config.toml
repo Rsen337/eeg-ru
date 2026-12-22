@@ -1,7 +1,7 @@
 [server]
 maxUploadSize = 1000
 headless = true
-# Needed for file uploads behind the Hugging Face Spaces proxy (otherwise uploads fail with 403)
+# Needed for file uploads behind a hosting proxy (otherwise uploads fail with 403)
 enableXsrfProtection = false
 enableCORS = false
 
@@ -10,3 +10,4 @@ gatherUsageStats = false
 
 [theme]
 base = "light"
+primaryColor = "#257de0"

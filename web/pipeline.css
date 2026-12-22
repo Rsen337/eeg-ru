@@ -1,0 +1,10 @@
+.wrap{background:var(--bg);border-radius:14px;overflow:hidden;color:var(--ink)}
+.rail{display:flex;gap:2px;padding:14px 16px 0;overflow-x:auto;scrollbar-width:none}
+.rail button{flex:1 1 0;min-width:88px;border:0;border-top:3px solid var(--grid);border-radius:0;padding:8px 6px 6px 2px;text-align:left;font-size:13.5px;line-height:1.25;color:var(--ink2);position:relative;vertical-align:top;display:flex;align-items:flex-start}
+.rail button.done{border-top-color:#1c5f9f}.rail button.now{color:var(--ink);font-weight:600}
+.rail button b{position:absolute;left:0;top:-3px;height:3px;background:#5aa9f5;width:0}
+.main{display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:0 24px;padding:8px 20px 6px}
+.side{padding-top:16px;font-size:15.5px;line-height:1.5}.side h3{font-size:21px;margin-bottom:10px}
+.side .why{color:var(--ink2);font-size:14.5px}.side .big{font-size:52px;line-height:1.05;font-weight:600;margin:6px 0 2px}
+.ctl{display:flex;gap:8px;align-items:center;padding:8px 20px 16px;flex-wrap:wrap}.ctl span{color:var(--ink2);font-size:13.5px;margin-left:auto}
+@media (max-width:760px){.main{grid-template-columns:minmax(0,1fr);padding:8px 14px}.side{min-height:210px}.rail button{min-width:0;font-size:0;padding:0;min-height:22px}}

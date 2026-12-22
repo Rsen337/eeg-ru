@@ -1,0 +1,6 @@
+.hero{display:grid;grid-template-columns:minmax(230px,300px) minmax(0,1fr);gap:28px;align-items:center}
+.num{font-size:72px;font-weight:600;line-height:1;letter-spacing:-.02em;margin:2px 0 6px}
+.lab{font-size:20px;font-weight:600;line-height:1.25;display:flex;gap:9px;align-items:flex-start}
+.lab i{flex:none;width:12px;height:12px;border-radius:50%;margin-top:7px}
+.stack{display:grid;gap:16px}
+@media (max-width:760px){.hero{grid-template-columns:minmax(0,1fr);gap:16px}.num{font-size:60px}}
