@@ -27,7 +27,9 @@ import eeg_core as core  # noqa: E402
 import viz  # noqa: E402
 
 st.set_page_config(page_title="Детектор патологической ЭЭГ", page_icon="🧠", layout="wide")
-torch.set_num_threads(max(1, os.cpu_count() or 1))
+# На общем сервере cpu_count() показывает ядра всей машины, а не долю приложения: лишние потоки
+# тратят в несколько раз больше процессорного времени почти без ускорения.
+torch.set_num_threads(min(2, os.cpu_count() or 1))
 DEVICE = "cpu"
 # Входит в ключи кэша: после обновления кода или данных на сервере старые объекты не используются.
 VERSION = "-".join(str((HERE / f).stat().st_mtime_ns) for f in
