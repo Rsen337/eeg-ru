@@ -137,8 +137,10 @@ st.title("Детектор патологической ЭЭГ")
 st.write("Загрузите запись ЭЭГ. Программа покажет, как она её обрабатывает, оценит вероятность патологии "
          "и объяснит, на что опиралась.")
 
+# Без type=["edf"]: iPhone и iPad не знают это расширение и делают все файлы недоступными для выбора.
+# Формат проверяется ниже по содержимому.
 up = st.file_uploader("Файл EDF / EDF+: референтный монтаж, 19 электродов системы 10-20, желательно A1/A2",
-                      type=["edf"], accept_multiple_files=False)
+                      accept_multiple_files=False)
 if up is None:
     st.caption("Файл обрабатывается только в памяти и не сохраняется.")
     st.markdown("""
@@ -152,6 +154,10 @@ if up is None:
     st.stop()
 
 data = up.getvalue()
+if data[:8].strip() != b"0":  # так начинается любой файл EDF/EDF+
+    st.error(f"Файл «{up.name}» не в формате EDF. Нужна запись ЭЭГ в формате EDF или EDF+ (обычно с расширением .edf). "
+             "Если файл в архиве ZIP, сначала распакуйте его.")
+    st.stop()
 fhash = hashlib.sha1(data).hexdigest()
 
 h_age, h_sex = header_age_sex(data)
